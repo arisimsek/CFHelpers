@@ -1,0 +1,15 @@
+project(VirtualInputTest)
+
+file(GLOB_RECURSE ${PROJECT_NAME}_SRC CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/*.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/*.hpp
+    ${CMAKE_SOURCE_DIR}/includes/Debug.cpp
+)
+
+add_executable(${PROJECT_NAME} ${${PROJECT_NAME}_SRC})
+
+COPY_HID_DRIVER(${PROJECT_NAME})
+RUN_AS_ADMIN(${PROJECT_NAME})
+target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_23)
+

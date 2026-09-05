@@ -1,0 +1,9 @@
+build
+out
+vs_build
+vcpkg_installed
+.out
+.vs
+.vscode
+.idea
+cmake-*

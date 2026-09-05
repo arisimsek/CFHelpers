@@ -1,0 +1,102 @@
+name: build x64-windows-static
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'Release'
+        type: choice
+        options: [Release]
+
+env:
+  BUILD_TYPE: Release
+  VCPKG_TRIPLET: x64-windows-static
+  VCPKG_DEFAULT_TRIPLET: x64-windows-static
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Cache full vcpkg
+      uses: actions/cache@v4
+      id: cache-vcpkg
+      with:
+        path: ${{ github.workspace }}/vcpkg
+        key: ${{ runner.os }}-vcpkg-full-${{ hashFiles('CMakeLists.txt') }}
+        restore-keys: |
+          vcpkg-full-${{ hashFiles('CMakeLists.txt') }}
+
+    - name: Setup vcpkg
+      if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+      shell: powershell
+      run: |
+        git clone --depth=1 --branch 2025.06.13 https://github.com/microsoft/vcpkg.git
+
+    - name: Bootstrap vcpkg
+      if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+      shell: powershell
+      run: |
+        cd vcpkg
+        .\bootstrap-vcpkg.bat
+
+    - name: Install dependencies
+      if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+      shell: powershell
+      run: |
+        cd vcpkg
+        .\vcpkg.exe install leptonica:x64-windows-static
+        .\vcpkg.exe install tesseract:x64-windows-static
+        .\vcpkg.exe install directxtk:x64-windows-static
+
+    - name: Configure CMake
+      shell: powershell
+      run: |
+        cmake `
+              -B build `
+              -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake `
+              -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} `
+              -DVCPKG_TARGET_TRIPLET=${{ env.VCPKG_TRIPLET }} `
+              -DVCPKG_MANIFEST_MODE=OFF `
+              -G "Visual Studio 17 2022" -A x64 `
+
+    - name: Build
+      shell: powershell
+      run: cmake --build build --target ALL_BUILD --config ${{ env.BUILD_TYPE }}
+
+    - name: Upload trade_helper
+      uses: actions/upload-artifact@v4
+      with:
+        name: TradeHelper
+        path: build/src/trade_helper/${{ env.BUILD_TYPE }}
+
+    - name: Upload adventure_assistant
+      uses: actions/upload-artifact@v4
+      with:
+        name: AdventureAssistant
+        path: build/src/adventure_assistant/${{ env.BUILD_TYPE }}
+
+    - name: Upload super_mouse_connector
+      uses: actions/upload-artifact@v4
+      with:
+        name: SuperMouseConnector
+        path: build/src/super_mouse_connector/${{ env.BUILD_TYPE }}
+
+    - name: Upload step_recorder
+      uses: actions/upload-artifact@v4
+      with:
+        name: StepRecorder
+        path: build/src/step_recorder/${{ env.BUILD_TYPE }}
+
+    - name: Clean vcpkg cache
+      shell: powershell
+      run: |
+        cd vcpkg
+        Remove-Item -Path .\buildtrees -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path .\packages -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path .\downloads -Recurse -Force -ErrorAction SilentlyContinue
