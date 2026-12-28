@@ -2,6 +2,8 @@
 
 #include <filesystem>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 
 #include <windows.h>
 
@@ -27,64 +29,106 @@ class VirtualInput : public NonCopyable
     typedef int (*pSimulateInputChar)(char *str);
     typedef int (*pVKConversion)(int vk);
 
-  public:
-    static void CheckDriverFileIntegrity()
+    struct DriverProfile
     {
-        auto driver_cwd = std::filesystem::current_path() / "hid_driver";
-        auto driver_manager_path = driver_cwd / "ddc.exe";
-        auto driver_cat = driver_cwd / "ddhid60400.cat";
-        auto driver_inf = driver_cwd / "ddhid60400.inf";
-        auto driver_sys = driver_cwd / "ddhid60400.sys";
-        auto driver_dll = driver_cwd / "ddhid60400.dll";
+        const wchar_t *service_name;
+        const wchar_t *dll_name;
+    };
 
-        if (!std::filesystem::exists(driver_manager_path))
+    // Prefer the current DD HID package, then keep compatibility with older packages.
+    inline static constexpr DriverProfile kDriverProfiles[] = {
+        {L"ddhid72000", L"hid.72000.dll"},
+        {L"ddhid63340", L"ddhid.63340.dll"},
+        {L"ddhid60400", L"ddhid60400.dll"},
+    };
+
+    static std::filesystem::path GetExecutableDirectory()
+    {
+        std::wstring executable_path(32768, L'\0');
+        const DWORD buffer_size = static_cast<DWORD>(executable_path.size());
+        const DWORD length = GetModuleFileNameW(nullptr, executable_path.data(), buffer_size);
+
+        if (length == 0 || length >= buffer_size)
         {
-            throw std::runtime_error("Could not find ddc.exe in the driver directory.");
+            throw std::runtime_error("Unable to determine the executable directory.");
         }
 
-        if (!std::filesystem::exists(driver_cat))
-        {
-            throw std::runtime_error("Could not find ddhid60400.cat in the driver directory.");
-        }
-
-        if (!std::filesystem::exists(driver_inf))
-        {
-            throw std::runtime_error("Could not find ddhid60400.inf in the driver directory.");
-        }
-
-        if (!std::filesystem::exists(driver_sys))
-        {
-            throw std::runtime_error("Could not find ddhid60400.sys in the driver directory.");
-        }
-
-        if (!std::filesystem::exists(driver_dll))
-        {
-            throw std::runtime_error("Could not find ddhid60400.dll in the driver directory.");
-        }
+        executable_path.resize(length);
+        return std::filesystem::path(executable_path).parent_path();
     }
 
-    static bool IsDriverInstalled()
+    static std::filesystem::path GetDriverDirectory()
     {
-        SC_HANDLE hSCM = OpenSCManager(nullptr, nullptr, SC_MANAGER_CONNECT);
+        return GetExecutableDirectory() / L"hid_driver";
+    }
+
+    static bool IsServiceRunning(const wchar_t *service_name)
+    {
+        SC_HANDLE hSCM = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
         if (!hSCM)
         {
             return false;
         }
 
-        SC_HANDLE hService = OpenServiceW(hSCM, L"ddhid60400", SERVICE_QUERY_STATUS);
-        bool loaded = false;
+        SC_HANDLE hService = OpenServiceW(hSCM, service_name, SERVICE_QUERY_STATUS);
+        bool running = false;
+
         if (hService)
         {
-            SERVICE_STATUS status;
-            if (QueryServiceStatus(hService, &status))
-            {
-                loaded = (status.dwCurrentState == SERVICE_RUNNING);
-            }
+            SERVICE_STATUS status{};
+            running = QueryServiceStatus(hService, &status) &&
+                      status.dwCurrentState == SERVICE_RUNNING;
             CloseServiceHandle(hService);
         }
-        CloseServiceHandle(hSCM);
 
-        return loaded;
+        CloseServiceHandle(hSCM);
+        return running;
+    }
+
+    static const DriverProfile *FindActiveDriverProfile()
+    {
+        const auto driver_directory = GetDriverDirectory();
+
+        for (const auto &profile : kDriverProfiles)
+        {
+            std::error_code ec;
+            const auto dll_path = driver_directory / profile.dll_name;
+            if (!std::filesystem::is_regular_file(dll_path, ec) || ec)
+            {
+                continue;
+            }
+
+            if (IsServiceRunning(profile.service_name))
+            {
+                return &profile;
+            }
+        }
+
+        return nullptr;
+    }
+
+  public:
+    static void CheckDriverFileIntegrity()
+    {
+        const auto driver_directory = GetDriverDirectory();
+
+        for (const auto &profile : kDriverProfiles)
+        {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(driver_directory / profile.dll_name, ec) && !ec)
+            {
+                return;
+            }
+        }
+
+        throw std::runtime_error(
+            "Could not find a supported DD HID DLL in the hid_driver directory. "
+            "Expected hid.72000.dll, ddhid.63340.dll, or ddhid60400.dll.");
+    }
+
+    static bool IsDriverInstalled()
+    {
+        return FindActiveDriverProfile() != nullptr;
     }
 
     static VirtualInput &New()
@@ -168,19 +212,23 @@ class VirtualInput : public NonCopyable
   private:
     VirtualInput()
     {
-        if (!IsDriverInstalled())
+        const DriverProfile *profile = FindActiveDriverProfile();
+        if (!profile)
         {
-            (void)::MessageBoxW(nullptr,
-                                L"模拟点击需要安装虚拟鼠标/键盘驱动，请进入程序目录下的 hid_driver "
-                                L"文件夹，安装驱动后再次尝试启动程序。",
-                                L"缺少必要的前置依赖", MB_OK | MB_ICONINFORMATION | MB_DEFBUTTON1);
-            throw std::runtime_error("Virtual mouse/keyboard driver not installed.");
+            (void)::MessageBoxW(
+                nullptr,
+                L"未检测到正在运行且与 DLL 匹配的 DD HID 驱动。请使用官方驱动包安装 HID 版本，"
+                L"并将同版本 DLL 放入程序目录下的 hid_driver 文件夹。",
+                L"DD HID 驱动未就绪",
+                MB_OK | MB_ICONINFORMATION | MB_DEFBUTTON1);
+            throw std::runtime_error("No supported, running DD HID driver/DLL pair was found.");
         }
 
-        hModule_ = LoadLibraryW(L"./hid_driver/ddhid60400.dll");
+        const auto dll_path = GetDriverDirectory() / profile->dll_name;
+        hModule_ = LoadLibraryW(dll_path.c_str());
         if (!hModule_)
         {
-            throw std::runtime_error("Failed to load dd.dll");
+            throw std::runtime_error("Failed to load the DD HID DLL matching the running driver.");
         }
 
         MouseButton = reinterpret_cast<pSimulateMouseButton>(GetProcAddress(hModule_, "DD_btn"));
@@ -190,22 +238,23 @@ class VirtualInput : public NonCopyable
         MouseMoveRelative = reinterpret_cast<pSimulateRelativeMouseMove>(GetProcAddress(hModule_, "DD_movR"));
         InputChar = reinterpret_cast<pSimulateInputChar>(GetProcAddress(hModule_, "DD_str"));
         VKConversion = reinterpret_cast<pVKConversion>(GetProcAddress(hModule_, "DD_todc"));
+
         if (!MouseButton || !MouseWheel || !PressKey || !MouseMove || !MouseMoveRelative || !InputChar || !VKConversion)
         {
             FreeLibrary(hModule_);
             hModule_ = nullptr;
-            throw std::runtime_error("Unable to obtain function address.");
+            throw std::runtime_error("Unable to obtain the required DD HID function addresses.");
         }
 
-        int init_result = MouseButton(SIMULATE_MOUSE_BUTTON_INIT);
+        const int init_result = MouseButton(SIMULATE_MOUSE_BUTTON_INIT);
         if (init_result != 1)
         {
             FreeLibrary(hModule_);
             hModule_ = nullptr;
-            throw std::runtime_error("Initialization failed.");
+            throw std::runtime_error("DD HID initialization failed.");
         }
     }
 
-    HMODULE hModule_;
+    HMODULE hModule_ = nullptr;
     static constexpr int SIMULATE_MOUSE_BUTTON_INIT = 0b00000000;
 };
